@@ -101,8 +101,13 @@ fn extract_zip(dir: &Path, base64_zip: &str) -> Result<()> {
 
 fn truncate_if_needed(mut str: String, max_len: usize) -> String {
     if str.len() > max_len {
-        // Note: This could panic if truncating multi-byte characters!
-        str.truncate(max_len);
+        // `String::truncate` panics if the index isn't on a char boundary, which happens when
+        // `max_len` lands in the middle of a multi-byte character. Back up to the previous boundary.
+        let mut end = max_len;
+        while !str.is_char_boundary(end) {
+            end -= 1;
+        }
+        str.truncate(end);
         str += "\n[Truncated]";
     }
     str
@@ -120,7 +125,9 @@ fn truncate_response(mut response: ExecuteResponse) -> ExecuteResponse {
             ),
         )
     });
-    remaining_len -= response.file_output.as_ref().map(|x| x.len()).unwrap_or(0);
+    // The "[Truncated]" suffix can push the output slightly over its share, so don't underflow.
+    remaining_len =
+        remaining_len.saturating_sub(response.file_output.as_ref().map(|x| x.len()).unwrap_or(0));
 
     response.stderr = truncate_if_needed(
         response.stderr,
@@ -129,7 +136,7 @@ fn truncate_response(mut response: ExecuteResponse) -> ExecuteResponse {
             remaining_len - min(response.stdout.len(), remaining_len),
         ),
     );
-    remaining_len -= response.stderr.len();
+    remaining_len = remaining_len.saturating_sub(response.stderr.len());
 
     response.stdout = truncate_if_needed(response.stdout, remaining_len);
 
@@ -255,4 +262,134 @@ pub async fn execute_handler(
     Json(payload): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, AppError> {
     Ok(Json(execute(payload, state.s3_client).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARKER: &str = "\n[Truncated]";
+
+    fn response(stdout: &str, stderr: &str, file_output: Option<&str>) -> ExecuteResponse {
+        ExecuteResponse {
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            file_output: file_output.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn truncate_if_needed_leaves_short_strings_alone() {
+        assert_eq!(truncate_if_needed("hello".to_string(), 10), "hello");
+        assert_eq!(truncate_if_needed("hello".to_string(), 5), "hello");
+        assert_eq!(truncate_if_needed(String::new(), 0), "");
+    }
+
+    #[test]
+    fn truncate_if_needed_truncates_long_strings() {
+        assert_eq!(
+            truncate_if_needed("hello world".to_string(), 5),
+            format!("hello{MARKER}")
+        );
+        assert_eq!(truncate_if_needed("hello".to_string(), 0), MARKER);
+    }
+
+    #[test]
+    fn truncate_if_needed_does_not_split_multi_byte_characters() {
+        // "é" is 2 bytes, "€" is 3 bytes and "🐄" is 4 bytes.
+        assert_eq!(
+            truncate_if_needed("ééé".to_string(), 3),
+            format!("é{MARKER}")
+        );
+        assert_eq!(
+            truncate_if_needed("€€".to_string(), 5),
+            format!("€{MARKER}")
+        );
+        assert_eq!(
+            truncate_if_needed("🐄🐄".to_string(), 7),
+            format!("🐄{MARKER}")
+        );
+        // The first character doesn't fit at all.
+        assert_eq!(truncate_if_needed("🐄".to_string(), 3), MARKER);
+        assert_eq!(truncate_if_needed("🐄".to_string(), 0), MARKER);
+        // A character that fits exactly is kept.
+        assert_eq!(
+            truncate_if_needed("ééé".to_string(), 4),
+            format!("éé{MARKER}")
+        );
+    }
+
+    #[test]
+    fn truncate_response_leaves_small_responses_alone() {
+        let truncated = truncate_response(response("out", "err", Some("file")));
+        assert_eq!(truncated.stdout, "out");
+        assert_eq!(truncated.stderr, "err");
+        assert_eq!(truncated.file_output.as_deref(), Some("file"));
+    }
+
+    #[test]
+    fn truncate_response_gives_stdout_everything_when_it_is_the_only_output() {
+        let truncated = truncate_response(response(&"a".repeat(6_000_000), "", None));
+        assert_eq!(truncated.stdout.len(), 5_000_000 + MARKER.len());
+        assert!(truncated.stdout.ends_with(MARKER));
+        assert_eq!(truncated.file_output, None);
+    }
+
+    #[test]
+    fn truncate_response_splits_the_limit_between_stdout_and_stderr() {
+        let truncated = truncate_response(response(
+            &"a".repeat(6_000_000),
+            &"b".repeat(6_000_000),
+            None,
+        ));
+        // stderr gets half. The marker counts against the rest, which is what stdout gets.
+        assert_eq!(truncated.stderr.len(), 2_500_000 + MARKER.len());
+        assert_eq!(truncated.stdout.len(), 2_500_000);
+    }
+
+    #[test]
+    fn truncate_response_keeps_a_short_stderr_whole() {
+        let truncated = truncate_response(response(&"a".repeat(6_000_000), "short", None));
+        assert_eq!(truncated.stderr, "short");
+        assert_eq!(
+            truncated.stdout.len(),
+            5_000_000 - "short".len() + MARKER.len()
+        );
+    }
+
+    #[test]
+    fn truncate_response_gives_file_output_a_third_when_everything_is_large() {
+        let truncated = truncate_response(response(
+            &"a".repeat(6_000_000),
+            &"b".repeat(6_000_000),
+            Some(&"c".repeat(6_000_000)),
+        ));
+        assert_eq!(
+            truncated.file_output.as_ref().unwrap().len(),
+            5_000_000 / 3 + MARKER.len()
+        );
+        assert!(truncated.stderr.ends_with(MARKER));
+        assert!(truncated.stdout.ends_with(MARKER));
+    }
+
+    #[test]
+    fn truncate_response_handles_a_file_output_larger_than_the_limit() {
+        // The truncation marker pushes the file output slightly over 5 MB when nothing else was
+        // printed. This used to underflow when working out how much room is left.
+        let truncated = truncate_response(response("", "", Some(&"c".repeat(6_000_000))));
+        assert!(truncated.file_output.unwrap().ends_with(MARKER));
+    }
+
+    #[test]
+    fn truncate_response_survives_multi_byte_output() {
+        let truncated = truncate_response(response(
+            &"🐄".repeat(2_000_000),
+            &"€".repeat(3_000_000),
+            Some(&"é".repeat(4_000_000)),
+        ));
+        assert!(truncated.stdout.ends_with(MARKER));
+        assert!(truncated.stderr.ends_with(MARKER));
+        assert!(truncated.file_output.unwrap().ends_with(MARKER));
+    }
 }
