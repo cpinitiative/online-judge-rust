@@ -164,7 +164,16 @@ pub async fn execute(
         ))?)
     };
 
-    if let Some(ref name) = payload.options.file_io_name {
+    // The IDE sends "" when file I/O isn't being used. Treat that the same as no file I/O: joining
+    // an empty name onto the temp dir and setting an extension produces `/tmp/.tmpXXXX.in`, a
+    // sibling of the temp dir that is never cleaned up.
+    let file_io_name = payload
+        .options
+        .file_io_name
+        .as_deref()
+        .filter(|name| !name.is_empty());
+
+    if let Some(name) = file_io_name {
         if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(anyhow!(
                 "Invalid file I/O name. It must be alphanumeric, like \"cowdating\"."
@@ -199,7 +208,7 @@ pub async fn execute(
         _ => Verdict::RuntimeError,
     };
 
-    let file_output = if let Some(name) = payload.options.file_io_name {
+    let file_output = if let Some(name) = file_io_name {
         let output_file_path = tmp_dir.path().join(name).with_extension("out");
         if Path::exists(&output_file_path) {
             Some(String::from_utf8_lossy(&fs::read(output_file_path)?).into_owned())
