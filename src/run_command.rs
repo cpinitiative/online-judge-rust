@@ -80,6 +80,11 @@ fn parse_timing_stderr(stderr: &str) -> Result<TimingOutput> {
     })
 }
 
+/// Formats a timeout for GNU `timeout`, keeping millisecond precision (e.g. 1500 -> "1.500s").
+fn format_timeout(timeout_ms: u32) -> String {
+    format!("{}.{:03}s", timeout_ms / 1000, timeout_ms % 1000)
+}
+
 pub fn run_command(
     command: &str,
     working_dir: &Path,
@@ -88,7 +93,7 @@ pub fn run_command(
     let mut process = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "{} {}s {command}",
+            "{} {} {command}",
             if cfg!(target_os = "macos") {
                 // ulimit -s unlimited does not work on mac os
                 // use `brew install gtime` to install linux time on mac os
@@ -97,7 +102,7 @@ pub fn run_command(
             } else {
                 "ulimit -c 0 && ulimit -s unlimited && /usr/bin/time -v /usr/bin/timeout"
             },
-            options.timeout_ms / 1000
+            format_timeout(options.timeout_ms)
         ))
         .current_dir(working_dir)
         .stdin(Stdio::piped())
@@ -129,4 +134,17 @@ pub fn run_command(
         wall_time: timing_output.wall_time,
         memory_usage: timing_output.memory_usage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_timeout;
+
+    #[test]
+    fn format_timeout_keeps_millisecond_precision() {
+        assert_eq!(format_timeout(1500), "1.500s");
+        assert_eq!(format_timeout(2000), "2.000s");
+        assert_eq!(format_timeout(20), "0.020s");
+        assert_eq!(format_timeout(0), "0.000s");
+    }
 }
