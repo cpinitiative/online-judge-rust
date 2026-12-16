@@ -33,6 +33,15 @@ And POST `http://localhost:9001/compile-and-execute`.
 
 Continuous deployment is set up with Github Actions; all you need to do is push to main.
 
+### AWS permissions
+
+The Lambda's execution role needs these on the `online-judge-rust-data` bucket:
+
+- `s3:PutObject` on `inputs/*` (presigned `/large-input` uploads) and `outputs/*` (large outputs)
+- `s3:GetObject` on `inputs/*` and `outputs/*`
+- `s3:DeleteObject` on `inputs/*`, so that `execute` can delete a large input after reading it.
+  Without it the delete fails with a logged warning and the object stays in the bucket.
+
 ### Miscellaneous Commands
 
 

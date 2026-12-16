@@ -8,11 +8,14 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use aws_sdk_s3::{presigning::PresigningConfig, primitives::ByteStream};
+use aws_sdk_s3::{
+    error::DisplayErrorContext, presigning::PresigningConfig, primitives::ByteStream,
+};
 use axum::{extract::State, http::StatusCode, Json};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tempfile::{tempdir, NamedTempFile};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -136,6 +139,25 @@ fn truncate_response(mut response: ExecuteResponse) -> ExecuteResponse {
     response
 }
 
+/// Deletes an input uploaded through `/large-input` once it has been read.
+///
+/// This is best effort: the input is already in memory, so a failed delete (for example because the
+/// Lambda's role doesn't allow `s3:DeleteObject`) is only logged and doesn't fail the execution.
+async fn delete_input_object(s3_client: &aws_sdk_s3::Client, key: &str) {
+    if let Err(err) = s3_client
+        .delete_object()
+        .bucket("online-judge-rust-data")
+        .key(key)
+        .send()
+        .await
+    {
+        warn!(
+            "Failed to delete {key} from S3: {}",
+            DisplayErrorContext(&err)
+        );
+    }
+}
+
 pub async fn execute(
     payload: ExecuteRequest,
     s3_client: aws_sdk_s3::Client,
@@ -149,14 +171,20 @@ pub async fn execute(
             return Err(HTTPError(StatusCode::BAD_REQUEST, "Invalid stdin_id".to_string()).into());
         }
 
+        let key = format!("inputs/{stdin_id}.txt");
         let object = s3_client
             .get_object()
             .bucket("online-judge-rust-data")
-            .key(format!("inputs/{stdin_id}.txt"))
+            .key(&key)
             .send()
             .await?;
 
-        object.body.collect().await.map(|data| data.into_bytes())?
+        let stdin = object.body.collect().await.map(|data| data.into_bytes())?;
+
+        // The input is only ever used by this one execution, so don't leave it in the bucket.
+        delete_input_object(&s3_client, &key).await;
+
+        stdin
     } else {
         Bytes::from(payload.options.stdin.ok_or(HTTPError(
             StatusCode::BAD_REQUEST,
