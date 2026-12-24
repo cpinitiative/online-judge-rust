@@ -1,4 +1,10 @@
-use std::{fs::File, io::Write, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{
+    fs::File,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{anyhow, Context, Result};
 use aws_sdk_s3::{presigning::PresigningConfig, primitives::ByteStream};
@@ -124,6 +130,20 @@ fn to_json(response: &ExecuteResponse, max_len: usize) -> Option<Vec<u8>> {
     Some(json)
 }
 
+/// The file I/O name to use, if any.
+///
+/// The IDE sends "" when file I/O isn't being used. Treat that the same as no file I/O: joining an
+/// empty name onto the temp dir and setting an extension produces `/tmp/.tmpXXXX.in`, a sibling of
+/// the temp dir that is never cleaned up.
+fn file_io_name(name: &Option<String>) -> Option<&str> {
+    name.as_deref().filter(|name| !name.is_empty())
+}
+
+/// Where `{name}.{extension}` goes inside the temp dir.
+fn file_io_path(dir: &Path, name: &str, extension: &str) -> PathBuf {
+    dir.join(name).with_extension(extension)
+}
+
 pub async fn execute(
     payload: ExecuteRequest,
     s3_client: aws_sdk_s3::Client,
@@ -162,13 +182,15 @@ pub async fn execute(
         ))?)
     };
 
-    if let Some(ref name) = payload.options.file_io_name {
+    let file_io_name = file_io_name(&payload.options.file_io_name);
+
+    if let Some(name) = file_io_name {
         if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(anyhow!(
                 "Invalid file I/O name. It must be alphanumeric, like \"cowdating\"."
             ));
         }
-        let mut stdin_file = File::create(tmp_dir.path().join(name).with_extension("in"))?;
+        let mut stdin_file = File::create(file_io_path(tmp_dir.path(), name, "in"))?;
         stdin_file.write_all(&stdin)?;
     }
 
@@ -198,8 +220,8 @@ pub async fn execute(
         _ => Verdict::RuntimeError,
     };
 
-    let file_output = if let Some(name) = payload.options.file_io_name {
-        let output_file_path = tmp_dir.path().join(name).with_extension("out");
+    let file_output = if let Some(name) = file_io_name {
+        let output_file_path = file_io_path(tmp_dir.path(), name, "out");
         if Path::exists(&output_file_path) {
             let output = read_output(File::open(output_file_path)?, MAX_OUTPUT_LEN)?;
             Some(String::from_utf8_lossy(&output).into_owned())
@@ -300,5 +322,45 @@ mod tests {
             let json = serde_json::to_string(&serde_json::to_string(&response).unwrap()).unwrap();
             assert!(json.len() < 5_500_000, "{text:?}: {}", json.len());
         }
+    }
+
+    #[test]
+    fn no_file_io_name_means_no_file_io() {
+        assert_eq!(file_io_name(&None), None);
+    }
+
+    #[test]
+    fn empty_file_io_name_means_no_file_io() {
+        // This is what the IDE sends when file I/O isn't in use.
+        assert_eq!(file_io_name(&Some(String::new())), None);
+    }
+
+    #[test]
+    fn file_io_name_is_used_when_given() {
+        assert_eq!(
+            file_io_name(&Some("cowdating".to_string())),
+            Some("cowdating")
+        );
+    }
+
+    #[test]
+    fn file_io_files_are_inside_the_temp_dir() {
+        let dir = tempdir().unwrap();
+        for extension in ["in", "out"] {
+            let path = file_io_path(dir.path(), "cowdating", extension);
+            assert_eq!(path.parent(), Some(dir.path()));
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                format!("cowdating.{extension}")
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_name_would_put_the_file_outside_the_temp_dir() {
+        // This is the leak that treating "" as no file I/O avoids.
+        let dir = tempdir().unwrap();
+        let path = file_io_path(dir.path(), "", "in");
+        assert_ne!(path.parent(), Some(dir.path()));
     }
 }
