@@ -22,7 +22,7 @@ pub struct CommandOptions {
 pub struct CommandOutput {
     pub stdout: String,
     pub stderr: String,
-    pub wall_time: String, // time format is 0:00.00
+    pub wall_time: String, // in seconds, such as 1.50 or 12.34
     pub memory_usage: String,
 
     /// The underlying raw wait status. Note that this is different from an exit status.
@@ -34,6 +34,22 @@ struct TimingOutput {
     stderr: String,
     wall_time: String,
     memory_usage: String,
+}
+
+/// Converts the elapsed time printed by `time -v` to seconds, keeping its decimals as they are.
+///
+/// The format is m:ss.cc, so 0:01.50 gives 1.50, 0:12.34 gives 12.34 and 1:02.50 gives 62.50. From
+/// one hour on it is h:mm:ss, without decimals.
+fn elapsed_to_seconds(elapsed: &str) -> Result<String> {
+    let (whole, decimals) = elapsed.split_at(elapsed.find('.').unwrap_or(elapsed.len()));
+    let mut seconds = 0;
+    for part in whole.split(':') {
+        let part: u64 = part
+            .parse()
+            .with_context(|| format!("Failed to parse wall time: {elapsed}"))?;
+        seconds = seconds * 60 + part;
+    }
+    Ok(format!("{seconds}{decimals}"))
 }
 
 fn parse_timing_stderr(stderr: &str) -> Result<TimingOutput> {
@@ -65,17 +81,9 @@ fn parse_timing_stderr(stderr: &str) -> Result<TimingOutput> {
             "Failed to parse memory usage: Couldn't match regex"
         ))?;
 
-    let wall_time = if wall_time.len() > 3 {
-        wall_time[3..].to_string()
-    } else {
-        return Err(anyhow!(
-            "Failed to parse wall time: matched regex length less than expected"
-        ));
-    };
-
     Ok(TimingOutput {
         stderr: rest_of_string,
-        wall_time,
+        wall_time: elapsed_to_seconds(&wall_time)?,
         memory_usage,
     })
 }
@@ -129,4 +137,41 @@ pub fn run_command(
         wall_time: timing_output.wall_time,
         memory_usage: timing_output.memory_usage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_wall_time(elapsed: &str) -> Result<String> {
+        let stderr = format!(
+            "program's stderr\n\
+             \tCommand being timed: \"/usr/bin/timeout 5s ./run\"\n\
+             \tPercent of CPU this job got: 99%\n\
+             \tElapsed (wall clock) time (h:mm:ss or m:ss): {elapsed}\n\
+             \tMaximum resident set size (kbytes): 3456\n\
+             \tExit status: 0\n"
+        );
+        parse_timing_stderr(&stderr).map(|output| output.wall_time)
+    }
+
+    #[test]
+    fn wall_time_is_in_seconds() {
+        for (elapsed, seconds) in [
+            ("0:00.00", "0.00"),
+            ("0:01.50", "1.50"),
+            ("0:09.99", "9.99"),
+            ("0:12.34", "12.34"),
+            ("1:02.50", "62.50"),
+            ("10:00.07", "600.07"),
+            ("1:02:03", "3723"),
+        ] {
+            assert_eq!(parse_wall_time(elapsed).unwrap(), seconds);
+        }
+    }
+
+    #[test]
+    fn unexpected_wall_time_is_an_error() {
+        assert!(parse_wall_time("?").is_err());
+    }
 }

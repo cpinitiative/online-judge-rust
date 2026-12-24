@@ -68,7 +68,7 @@ pub struct ExecuteResponse {
     pub file_output: Option<String>,
 
     pub stderr: String,
-    pub wall_time: String, // time format is 0:00.00
+    pub wall_time: String, // in seconds, such as 1.50 or 12.34
     pub memory_usage: String,
 
     /// The underlying raw wait status. Note that this is different from an exit status.
