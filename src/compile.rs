@@ -187,13 +187,20 @@ pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
         },
     )?;
 
+    // If the Lambda's 1769 MB of memory are used up, Lambda kills the judge too. So C++ and Python
+    // programs get at most 1 GB, which also stops endless recursion. The rest is for the judge,
+    // which keeps the input and outputs in memory. Java has limits of its own.
     let run_command = match compile_request.language {
-        Language::Cpp => "./program".to_owned(),
+        // Sanitizers reserve terabytes of address space, so with them only the stack is limited.
+        Language::Cpp if compile_request.compiler_options.contains("-fsanitize=") => {
+            "ulimit -s 1000000; ./program".to_owned()
+        }
+        Language::Cpp => "ulimit -v 1000000; ./program".to_owned(),
         Language::Java21 => format!(
             "java {}",
             program_filename.file_stem().unwrap().to_str().unwrap()
         ),
-        Language::Py12 => "python3.12 program.py".to_owned(),
+        Language::Py12 => "ulimit -v 1000000; python3.12 program.py".to_owned(),
     };
 
     let base64_files = if ExitStatus::from_raw(compile_output.exit_code).success() {
