@@ -1,10 +1,4 @@
-use std::{
-    fs::{self, File},
-    io::Write,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::Command,
-};
+use std::{fs::File, io::Write, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use anyhow::{anyhow, Context, Result};
 use aws_sdk_s3::{presigning::PresigningConfig, primitives::ByteStream};
@@ -16,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, HTTPError},
-    run_command::{run_command, CommandOptions},
+    run_command::{read_output, run_command, CommandOptions},
     types::Executable,
     AppState,
 };
@@ -176,7 +170,7 @@ pub async fn execute(
     let file_output = if let Some(name) = payload.options.file_io_name {
         let output_file_path = tmp_dir.path().join(name).with_extension("out");
         if Path::exists(&output_file_path) {
-            Some(String::from_utf8_lossy(&fs::read(output_file_path)?).into_owned())
+            Some(read_output(File::open(output_file_path)?)?)
         } else {
             None
         }
