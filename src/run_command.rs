@@ -1,8 +1,8 @@
 //! Provides a function to run a command and return the output.
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Output, Stdio};
 use std::{os::unix::process::ExitStatusExt, process::Command, str};
 
 use anyhow::Result;
@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 pub struct CommandOptions {
     pub stdin: Bytes,
     pub timeout_ms: u32,
+
+    /// Of a longer stdout or stderr, only the beginning and the end are returned.
+    pub max_output_len: usize,
 }
 
 #[derive(Serialize)]
@@ -28,6 +31,56 @@ pub struct CommandOutput {
     /// The underlying raw wait status. Note that this is different from an exit status.
     pub exit_code: i32,
     pub exit_signal: Option<String>,
+}
+
+/// Reads a pipe or file to its end, but if that is more than `max_len` bytes, returns only the
+/// beginning and the end.
+///
+/// So a program that prints forever can't use up the Lambda's memory, and runs until its time is up
+/// like any other endless loop.
+pub fn read_output(mut source: impl Read, max_len: usize) -> io::Result<Vec<u8>> {
+    const PART_LEN: usize = 100_000;
+
+    let mut output = Vec::new();
+    source
+        .by_ref()
+        .take(max_len as u64)
+        .read_to_end(&mut output)?;
+
+    // `time` writes its statistics at the end of stderr, so always keep that in one piece.
+    let mut end = output.split_off(output.len().saturating_sub(PART_LEN));
+    let mut too_long = false;
+    while source
+        .by_ref()
+        .take(PART_LEN as u64)
+        .read_to_end(&mut end)?
+        > 0
+    {
+        too_long = true;
+        end.drain(..end.len().saturating_sub(PART_LEN));
+    }
+    if too_long {
+        output.truncate(PART_LEN);
+        output.extend_from_slice(b"\n[Truncated]\n");
+    }
+    output.append(&mut end);
+    Ok(output)
+}
+
+/// `Child::wait_with_output` with a limit for the length of each output.
+fn wait_with_output(mut process: Child, max_output_len: usize) -> io::Result<Output> {
+    let stdout_pipe = process.stdout.take().expect("Failed to open stdout");
+    let stderr_pipe = process.stderr.take().expect("Failed to open stderr");
+    let (stdout, stderr) = std::thread::scope(|scope| {
+        let stdout = scope.spawn(|| read_output(stdout_pipe, max_output_len));
+        let stderr = read_output(stderr_pipe, max_output_len);
+        (stdout.join().expect("Failed to read stdout"), stderr)
+    });
+    Ok(Output {
+        status: process.wait()?,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
 }
 
 struct TimingOutput {
@@ -121,7 +174,7 @@ pub fn run_command(
         let _ = stdin_pipe.write_all(&options.stdin);
     });
 
-    let process = process.wait_with_output()?;
+    let process = wait_with_output(process, options.max_output_len)?;
 
     let timing_output = parse_timing_stderr(String::from_utf8_lossy(&process.stderr).as_ref())?;
 
@@ -173,5 +226,68 @@ mod tests {
     #[test]
     fn unexpected_wall_time_is_an_error() {
         assert!(parse_wall_time("?").is_err());
+    }
+
+    /// Numbered lines, so that any missing or repeated part is noticed.
+    fn long_output(len: usize) -> Vec<u8> {
+        let mut output: Vec<u8> = (0..len / 2)
+            .flat_map(|i| format!("{i}\n").into_bytes())
+            .collect();
+        output.truncate(len);
+        output
+    }
+
+    #[test]
+    fn returns_all_of_an_output_up_to_the_limit() {
+        for len in [0, 1, 99_999, 100_000, 100_001, 299_999, 300_000] {
+            let output = long_output(len);
+            assert!(
+                read_output(&output[..], 300_000).unwrap() == output,
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn returns_beginning_and_end_of_a_longer_output() {
+        let marker = b"\n[Truncated]\n";
+        for len in [300_001, 399_999, 400_000, 400_001, 1_000_000] {
+            let output = long_output(len);
+            let expected = [&output[..100_000], marker, &output[len - 100_000..]].concat();
+            assert!(
+                read_output(&output[..], 300_000).unwrap() == expected,
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_statistics_after_a_long_stderr() {
+        let statistics = "\tCommand being timed: \"./run\"\n\
+                          \tElapsed (wall clock) time (h:mm:ss or m:ss): 0:05.00\n\
+                          \tMaximum resident set size (kbytes): 3456\n";
+        // Also with the limit in the middle of the statistics
+        for len in (299_800..=300_010).chain([1_000_000]) {
+            let stderr = "x".repeat(len) + statistics;
+            let stderr = read_output(stderr.as_bytes(), 300_000).unwrap();
+            let output = parse_timing_stderr(str::from_utf8(&stderr).unwrap()).unwrap();
+            assert_eq!(output.wall_time, "5.00");
+        }
+    }
+
+    #[test]
+    fn limits_both_outputs_of_a_process() {
+        let process = Command::new("sh")
+            .arg("-c")
+            .arg("head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2; echo end >&2; exit 3")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = wait_with_output(process, 300_000).unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert!(output.stdout.len() < 300_000);
+        assert!(output.stderr.len() < 300_000);
+        assert!(output.stderr.ends_with(b"end\n"));
     }
 }

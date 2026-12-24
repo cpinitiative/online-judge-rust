@@ -182,6 +182,8 @@ pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
         CommandOptions {
             stdin: Bytes::new(),
             timeout_ms: 20000,
+            // The response has to fit in 6 MB, together with up to 5.5 MB from the program.
+            max_output_len: 500_000,
         },
     )?;
 
