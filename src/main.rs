@@ -2,7 +2,7 @@ use std::fs;
 
 use aws_sdk_s3::presigning::PresigningConfig;
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     routing::{get, post},
     Json, Router,
 };
@@ -21,6 +21,12 @@ use compile_and_execute::compile_and_execute_handler;
 use execute::execute_handler;
 use serde::Serialize;
 use uuid::Uuid;
+
+/// The largest request that a Lambda function URL lets through. axum's default limit is 2 MiB.
+///
+/// Lambda counts the body after escaping it as a JSON string, so it can refuse a smaller body that
+/// has many newlines or quotes. `/large-input` has no such limit.
+const MAX_REQUEST_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
@@ -57,6 +63,17 @@ async fn large_input_handler(
     }))
 }
 
+fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index_page))
+        .route("/compile", post(compile_handler))
+        .route("/execute", post(execute_handler))
+        .route("/compile-and-execute", post(compile_and_execute_handler))
+        .route("/large-input", post(large_input_handler))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     tracing::init_default_subscriber();
@@ -66,15 +83,50 @@ async fn main() -> Result<(), Error> {
 
     fs::create_dir_all("/tmp/precompiled-headers/bits/stdc++.h.gch")?;
 
-    let state = AppState { s3_client };
+    run(app(AppState { s3_client })).await
+}
 
-    let app = Router::new()
-        .route("/", get(index_page))
-        .route("/compile", post(compile_handler))
-        .route("/execute", post(execute_handler))
-        .route("/compile-and-execute", post(compile_and_execute_handler))
-        .route("/large-input", post(large_input_handler))
-        .with_state(state);
+#[cfg(test)]
+mod tests {
+    use aws_sdk_s3::config::BehaviorVersion;
+    use axum::{
+        body::Body,
+        http::{header::CONTENT_TYPE, Request, StatusCode},
+    };
+    use lambda_http::tower::ServiceExt;
 
-    run(app).await
+    use super::*;
+
+    /// Posts JSON of exactly `len` bytes that isn't a valid request, so that nothing gets run.
+    async fn post_json(path: &str, len: usize) -> StatusCode {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .build();
+        let state = AppState {
+            s3_client: aws_sdk_s3::Client::from_conf(config),
+        };
+        let request = Request::post(path)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"stdin":"{}"}}"#,
+                "x".repeat(len - r#"{"stdin":""}"#.len())
+            )))
+            .unwrap();
+        app(state).oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn accepts_requests_up_to_the_lambda_limit() {
+        for path in ["/compile", "/execute", "/compile-and-execute"] {
+            // The whole body was read, and then lacked the required fields
+            assert_eq!(
+                post_json(path, MAX_REQUEST_BYTES).await,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            assert_eq!(
+                post_json(path, MAX_REQUEST_BYTES + 1).await,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
+    }
 }
