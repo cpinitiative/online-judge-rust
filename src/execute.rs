@@ -38,8 +38,6 @@ pub struct ExecuteOptions {
     /// Alphanumeric string if you want file I/O to be supported, such as "cowdating".
     ///
     /// Will create the files `file_io_name`.in and read `file_io_name`.out.
-    ///
-    /// The IDE sends an empty string if file I/O is off.
     pub file_io_name: Option<String>,
 }
 
@@ -189,8 +187,7 @@ pub async fn execute(
         ))?)
     };
 
-    let file_io_name = payload.options.file_io_name.filter(|name| !name.is_empty());
-    if let Some(ref name) = file_io_name {
+    if let Some(ref name) = payload.options.file_io_name {
         if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(anyhow!(
                 "Invalid file I/O name. It must be alphanumeric, like \"cowdating\"."
@@ -225,7 +222,7 @@ pub async fn execute(
         _ => Verdict::RuntimeError,
     };
 
-    let file_output = if let Some(name) = file_io_name {
+    let file_output = if let Some(name) = payload.options.file_io_name {
         let output_file_path = tmp_dir.path().join(name).with_extension("out");
         if Path::exists(&output_file_path) {
             Some(String::from_utf8_lossy(&fs::read(output_file_path)?).into_owned())
