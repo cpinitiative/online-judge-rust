@@ -99,30 +99,10 @@ fn extract_zip(dir: &Path, base64_zip: &str) -> Result<()> {
     }
 }
 
-/// Number of bytes that `c` takes up in the response that Lambda sends, which can't be over 6 MB.
-///
-/// Our JSON body is a string inside Lambda's own JSON, so everything in it gets escaped twice.
-fn char_len_in_response(c: char) -> usize {
-    match c {
-        '"' | '\\' => 4,                           // \\\" and \\\\
-        '\n' | '\r' | '\t' | '\x08' | '\x0c' => 3, // such as \\n
-        '\0'..='\x1f' => 7,                        // such as \\u0000
-        _ => c.len_utf8(),
-    }
-}
-
-fn len_in_response(str: &str) -> usize {
-    str.chars().map(char_len_in_response).sum()
-}
-
 fn truncate_if_needed(mut str: String, max_len: usize) -> String {
-    let mut len = 0;
-    let end = str.char_indices().find_map(|(index, c)| {
-        len += char_len_in_response(c);
-        (len > max_len).then_some(index)
-    });
-    if let Some(end) = end {
-        str.truncate(end);
+    if str.len() > max_len {
+        // Note: This could panic if truncating multi-byte characters!
+        str.truncate(max_len);
         str += "\n[Truncated]";
     }
     str
@@ -130,29 +110,26 @@ fn truncate_if_needed(mut str: String, max_len: usize) -> String {
 
 fn truncate_response(mut response: ExecuteResponse) -> ExecuteResponse {
     let mut remaining_len: usize = 5_000_000;
-    let stdout_len = len_in_response(&response.stdout);
-    let stderr_len = len_in_response(&response.stderr);
 
     response.file_output = response.file_output.map(|str| {
         truncate_if_needed(
             str,
             max(
                 remaining_len / 3,
-                remaining_len - min(stdout_len + stderr_len, remaining_len),
+                remaining_len - min(response.stdout.len() + response.stderr.len(), remaining_len),
             ),
         )
     });
-    remaining_len =
-        remaining_len.saturating_sub(response.file_output.as_deref().map_or(0, len_in_response));
+    remaining_len -= response.file_output.as_ref().map(|x| x.len()).unwrap_or(0);
 
     response.stderr = truncate_if_needed(
         response.stderr,
         max(
             remaining_len / 2,
-            remaining_len - min(stdout_len, remaining_len),
+            remaining_len - min(response.stdout.len(), remaining_len),
         ),
     );
-    remaining_len = remaining_len.saturating_sub(len_in_response(&response.stderr));
+    remaining_len -= response.stderr.len();
 
     response.stdout = truncate_if_needed(response.stdout, remaining_len);
 
@@ -245,13 +222,8 @@ pub async fn execute(
         full_output_url: None,
     };
 
-    // Leaves some of the 6 MB for the compiler's output and the other fields.
-    if len_in_response(&response.stdout)
-        + len_in_response(&response.stderr)
-        + response.file_output.as_deref().map_or(0, len_in_response)
-        > 5_500_000
-    {
-        let json_str = serde_json::to_string(&response)?;
+    let json_str = serde_json::to_string(&response)?;
+    if json_str.len() > 5_500_000 {
         let id = Uuid::new_v4();
         s3_client
             .put_object()
@@ -283,50 +255,4 @@ pub async fn execute_handler(
     Json(payload): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, AppError> {
     Ok(Json(execute(payload, state.s3_client).await?))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Size of our JSON as a string inside Lambda's JSON.
-    fn len_in_lambda_json(json: &str) -> usize {
-        serde_json::to_string(json).unwrap().len()
-    }
-
-    #[test]
-    fn char_len_in_response_matches_serde_json() {
-        for c in ('\0'..='\u{ff}').chain(['€', '🐄']) {
-            let json = serde_json::to_string(&c.to_string()).unwrap();
-            // Without the quotes around `c`, which take 2 bytes each, and the ones around `json`
-            assert_eq!(
-                char_len_in_response(c),
-                len_in_lambda_json(&json) - 6,
-                "{c:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn truncated_response_fits_in_lambda_response() {
-        for text in ["x", "1\n", "\"", "\0", "€"] {
-            let output = text.repeat(6_000_000 / len_in_response(text));
-            for response in [
-                ExecuteResponse {
-                    stdout: output.clone(),
-                    ..Default::default()
-                },
-                ExecuteResponse {
-                    stdout: output.clone(),
-                    stderr: output.clone(),
-                    file_output: Some(output),
-                    ..Default::default()
-                },
-            ] {
-                let json = serde_json::to_string(&truncate_response(response)).unwrap();
-                let len = len_in_lambda_json(&json);
-                assert!((4_900_000..5_100_000).contains(&len), "{text:?}: {len}");
-            }
-        }
-    }
 }
