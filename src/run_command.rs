@@ -201,16 +201,79 @@ pub fn run_command(
 mod tests {
     use super::*;
 
-    fn parse_wall_time(elapsed: &str) -> Result<String> {
-        let stderr = format!(
-            "program's stderr\n\
-             \tCommand being timed: \"/usr/bin/timeout 5s ./run\"\n\
-             \tPercent of CPU this job got: 99%\n\
-             \tElapsed (wall clock) time (h:mm:ss or m:ss): {elapsed}\n\
-             \tMaximum resident set size (kbytes): 3456\n\
+    /// What GNU `time -v` appends to stderr, after the program's own stderr.
+    fn timing_output(wall_time: &str, max_rss_kb: &str) -> String {
+        format!(
+            "\tCommand being timed: \"/usr/bin/timeout 2s ./run\"\n\
+             \tUser time (seconds): 0.00\n\
+             \tSystem time (seconds): 0.00\n\
+             \tPercent of CPU this job got: 85%\n\
+             \tElapsed (wall clock) time (h:mm:ss or m:ss): {wall_time}\n\
+             \tAverage shared text size (kbytes): 0\n\
+             \tMaximum resident set size (kbytes): {max_rss_kb}\n\
              \tExit status: 0\n"
+        )
+    }
+
+    #[test]
+    fn parses_wall_time_and_memory_usage() {
+        let output = parse_timing_stderr(&timing_output("0:01.23", "3456")).unwrap();
+        assert_eq!(output.wall_time, "1.23");
+        assert_eq!(output.memory_usage, "3456");
+        assert_eq!(output.stderr, "");
+    }
+
+    #[test]
+    fn keeps_the_programs_own_stderr() {
+        let stderr = format!(
+            "warning: something\nsecond line\n{}",
+            timing_output("0:00.05", "10")
         );
-        parse_timing_stderr(&stderr).map(|output| output.wall_time)
+        let output = parse_timing_stderr(&stderr).unwrap();
+        assert_eq!(output.stderr, "warning: something\nsecond line\n");
+        assert_eq!(output.wall_time, "0.05");
+        assert_eq!(output.memory_usage, "10");
+    }
+
+    #[test]
+    fn uses_the_last_timing_block_if_the_program_prints_the_marker() {
+        let stderr = format!(
+            "\tCommand being timed: fake\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 9:99.99\n\
+             \tMaximum resident set size (kbytes): 1\n{}",
+            timing_output("0:00.50", "777")
+        );
+        let output = parse_timing_stderr(&stderr).unwrap();
+        assert_eq!(output.wall_time, "0.50");
+        assert_eq!(output.memory_usage, "777");
+        assert!(output.stderr.contains("fake"));
+    }
+
+    #[test]
+    fn fails_without_the_timing_block() {
+        let err = parse_timing_stderr("just the program's stderr\n")
+            .err()
+            .expect("should fail");
+        assert!(err.to_string().contains("Command being timed"));
+        assert!(parse_timing_stderr("").is_err());
+    }
+
+    #[test]
+    fn fails_if_the_wall_time_is_missing() {
+        let stderr = "\tCommand being timed: \"./run\"\n\tMaximum resident set size (kbytes): 5\n";
+        let err = parse_timing_stderr(stderr).err().expect("should fail");
+        assert!(err.to_string().contains("wall time"));
+    }
+
+    #[test]
+    fn fails_if_the_memory_usage_is_missing() {
+        let stderr = "\tCommand being timed: \"./run\"\n\
+                      \tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.01\n";
+        let err = parse_timing_stderr(stderr).err().expect("should fail");
+        assert!(err.to_string().contains("memory usage"));
+    }
+
+    fn parse_wall_time(elapsed: &str) -> Result<String> {
+        parse_timing_stderr(&timing_output(elapsed, "3456")).map(|output| output.wall_time)
     }
 
     #[test]
@@ -229,8 +292,10 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_wall_time_is_an_error() {
-        assert!(parse_wall_time("?").is_err());
+    fn fails_if_the_wall_time_is_not_a_time() {
+        for elapsed in ["?", "0:", "0:x1.50"] {
+            assert!(parse_wall_time(elapsed).is_err(), "{elapsed}");
+        }
     }
 
     /// Numbered lines, so that any missing or repeated part is noticed.
