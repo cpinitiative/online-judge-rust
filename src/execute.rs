@@ -22,14 +22,13 @@ use crate::{
 };
 use base64::{prelude::BASE64_STANDARD, Engine};
 
-/// Limits for the input and for each output, in bytes. Larger inputs are refused, and of larger
-/// outputs only the beginning and the end are kept.
+/// In bytes. Larger inputs are refused.
 const MAX_INPUT_LEN: i64 = 200_000_000;
-const MAX_OUTPUT_LEN: usize = 200_000_000;
 
-/// Limit for the JSON with the full output, in bytes. Some outputs get much longer there: a zero
-/// byte, for example, is \u0000. Uploading the JSON takes up to three times as much memory.
-const MAX_JSON_LEN: usize = 400_000_000;
+/// In bytes, for each output. Of larger ones, only the beginning and the end are kept. The longest
+/// right output of a USACO or CSES problem has 14 MB, and a program that prints in an endless loop
+/// can write 1 GB in 5 seconds.
+const MAX_OUTPUT_LEN: usize = 20_000_000;
 
 #[derive(Deserialize)]
 pub struct ExecuteRequest {
@@ -87,7 +86,6 @@ pub struct ExecuteResponse {
 
     /// If the output is too large, this will be Some(output_url).
     /// The output URL is a presigned S3 URL that contains this response with the full output.
-    /// If the output is too large even for that, this will be None.
     pub full_output_url: Option<String>,
 }
 
@@ -118,16 +116,6 @@ fn truncate(output: &mut String) {
         output.truncate(max_len);
         output.push_str("\n[Truncated]");
     }
-}
-
-/// Like `serde_json::to_vec`, but returns None if the JSON is longer than `max_len` bytes.
-fn to_json(response: &ExecuteResponse, max_len: usize) -> Option<Vec<u8>> {
-    let mut json = vec![0; max_len];
-    let mut unused = json.as_mut_slice();
-    serde_json::to_writer(&mut unused, response).ok()?;
-    let len = max_len - unused.len();
-    json.truncate(len);
-    Some(json)
 }
 
 /// The file I/O name to use, if any.
@@ -244,35 +232,31 @@ pub async fn execute(
         full_output_url: None,
     };
 
-    let json = to_json(&response, MAX_JSON_LEN);
-    // Lambda allows 6 MB per answer. It puts this JSON into another one, where each quotation mark
-    // and backslash takes two bytes. So a line break in an output, which is \n here, takes three.
-    let fits_in_answer = json.as_ref().is_some_and(|json| {
-        json.len() + json.iter().filter(|b| matches!(b, b'"' | b'\\')).count() <= 5_500_000
-    });
-    if !fits_in_answer {
-        if let Some(json) = json {
-            let id = Uuid::new_v4();
-            s3_client
-                .put_object()
-                .bucket("online-judge-rust-data")
-                .key(format!("outputs/{id}.json"))
-                .body(ByteStream::from(json))
-                .content_type("application/json")
-                .send()
-                .await?;
+    let json_str = serde_json::to_string(&response)?;
+    // Lambda allows 6 MB per answer. It puts this JSON into another one, where each quotation mark and
+    // backslash takes two bytes. So a line break in an output, which is \n here, takes three.
+    let size = json_str.len() + json_str.matches(['"', '\\']).count();
+    if size > 5_500_000 {
+        let id = Uuid::new_v4();
+        s3_client
+            .put_object()
+            .bucket("online-judge-rust-data")
+            .key(format!("outputs/{id}.json"))
+            .body(ByteStream::from(Bytes::from(json_str)))
+            .content_type("application/json")
+            .send()
+            .await?;
 
-            let presigned_url = s3_client
-                .get_object()
-                .bucket("online-judge-rust-data")
-                .key(format!("outputs/{id}.json"))
-                .presigned(PresigningConfig::expires_in(
-                    std::time::Duration::from_secs(60 * 60 * 24),
-                )?)
-                .await?;
+        let presigned_url = s3_client
+            .get_object()
+            .bucket("online-judge-rust-data")
+            .key(format!("outputs/{id}.json"))
+            .presigned(PresigningConfig::expires_in(
+                std::time::Duration::from_secs(60 * 60 * 24),
+            )?)
+            .await?;
 
-            response.full_output_url = Some(presigned_url.uri().to_string());
-        }
+        response.full_output_url = Some(presigned_url.uri().to_string());
         truncate(&mut response.stdout);
         truncate(&mut response.stderr);
         if let Some(output) = &mut response.file_output {
@@ -293,18 +277,6 @@ pub async fn execute_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn json_is_limited() {
-        let response = ExecuteResponse {
-            stdout: "\0".repeat(1000),
-            ..Default::default()
-        };
-        let json = serde_json::to_vec(&response).unwrap();
-        assert_eq!(to_json(&response, 1_000_000), Some(json.clone()));
-        assert_eq!(to_json(&response, json.len()), Some(json.clone()));
-        assert_eq!(to_json(&response, json.len() - 1), None);
-    }
 
     #[test]
     fn truncated_outputs_fit_in_lambda_response() {
