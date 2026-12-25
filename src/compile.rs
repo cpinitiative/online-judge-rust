@@ -90,6 +90,36 @@ fn precompile_headers(compile_request: &CompileRequest) -> Result<()> {
     Ok(())
 }
 
+/// Finds the name of the public top-level class, record, enum or interface. javac requires the file
+/// to have the same name.
+///
+/// Nested types don't count: a program can have public records and enums inside a class that isn't
+/// public itself.
+fn java_public_type(source_code: &str) -> Option<&str> {
+    // Comments and literals are matched to skip the braces and declarations in them.
+    let token_re = Regex::new(
+        r#"(?x)
+        //.* | /\*(?s:.*?)\*/
+        | """(?s:\\.|[^\\])*?""" | "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*'
+        | [{}]
+        | \bpublic\s+(?:(?:abstract|final|non-sealed|sealed|strictfp)\s+)*
+          (?:class|enum|interface|record)\s+(\w+)
+        "#,
+    )
+    .unwrap();
+
+    let mut depth: usize = 0;
+    for captures in token_re.captures_iter(source_code) {
+        match (&captures[0], captures.get(1)) {
+            ("{", _) => depth += 1,
+            ("}", _) => depth = depth.saturating_sub(1),
+            (_, Some(name)) if depth == 0 => return Some(name.as_str()),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
     let tmp_dir = tempdir()?;
     let tmp_out_dir = tempdir()?;
@@ -97,12 +127,9 @@ pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
     let program_filename: PathBuf = match compile_request.language {
         Language::Cpp => "program.cpp".into(),
         Language::Java21 => {
-            let re = Regex::new(r"public\s+class\s+(\w+)").unwrap();
-            if let Some(captures) = re.captures(&compile_request.source_code) {
-                format!("{}.java", &captures[1]).into()
-            } else {
-                "Main.java".into() // fallback, something went wrong
-            }
+            // If nothing is public, any file name works, and the main class is most likely Main.
+            let name = java_public_type(&compile_request.source_code).unwrap_or("Main");
+            format!("{name}.java").into()
         }
         Language::Py12 => "program.py".into(),
     };
@@ -155,16 +182,25 @@ pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
         CommandOptions {
             stdin: Bytes::new(),
             timeout_ms: 20000,
+            // The response has to fit in 6 MB, together with up to 5.5 MB from the program.
+            max_output_len: 500_000,
         },
     )?;
 
+    // If the Lambda's 1769 MB of memory are used up, Lambda kills the judge too. So C++ and Python
+    // programs get at most 1 GB, which also stops endless recursion. The rest is for the judge,
+    // which keeps the input and outputs in memory. Java has limits of its own.
     let run_command = match compile_request.language {
-        Language::Cpp => "./program".to_owned(),
+        // Sanitizers reserve terabytes of address space, so with them only the stack is limited.
+        Language::Cpp if compile_request.compiler_options.contains("-fsanitize=") => {
+            "ulimit -s 1000000; ./program".to_owned()
+        }
+        Language::Cpp => "ulimit -v 1000000; ./program".to_owned(),
         Language::Java21 => format!(
             "java {}",
             program_filename.file_stem().unwrap().to_str().unwrap()
         ),
-        Language::Py12 => "python3.12 program.py".to_owned(),
+        Language::Py12 => "ulimit -v 1000000; python3.12 program.py".to_owned(),
     };
 
     let base64_files = if ExitStatus::from_raw(compile_output.exit_code).success() {
@@ -196,4 +232,62 @@ pub async fn compile_handler(
     Json(payload): Json<CompileRequest>,
 ) -> Result<Json<CompileResponse>, AppError> {
     Ok(Json(compile(payload)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_java_public_type() {
+        for declaration in [
+            "public class Solution {",
+            "public final class Solution {",
+            "public abstract class Solution {",
+            "public strictfp class Solution {",
+            "public abstract strictfp class Solution {",
+            "public sealed class Solution permits A {",
+            "final public class Solution {",
+            "public\n  final\tclass\n  Solution<T> {",
+            "public record Solution(int x) {",
+            "public enum Solution {",
+            "public interface Solution {",
+        ] {
+            let source_code = format!("import java.util.*;\n\n{declaration}\n}}\n");
+            assert_eq!(
+                java_public_type(&source_code),
+                Some("Solution"),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn falls_back_without_java_public_type() {
+        for source_code in [
+            "class Main {}",
+            "class Main { public record Point(int x, int y) {} }",
+            "class Main { public enum Color { RED } }",
+            "class Main { public final class Node {} public static class Edge {} }",
+            "// public class Comment\nclass Main {}",
+            "/* public class Comment\n */ class Main {}",
+        ] {
+            assert_eq!(java_public_type(source_code), None, "{source_code}");
+        }
+    }
+
+    #[test]
+    fn skips_nested_types_comments_and_literals() {
+        for before in [
+            "class Graph { public record Edge(int to, int cost) {} }",
+            "// Every public class needs a file, {",
+            "/* public class Comment {\n * it's */",
+            r#"class A { String s = "{\"{"; char c = '{', d = '\'', e = '"'; }"#,
+            "class A { String s = \"\"\"\n  { \"quoted\" \\\"\"\" {\n  \"\"\"; }",
+            r#"@SuppressWarnings({"unchecked", "rawtypes"})"#,
+        ] {
+            let source_code = format!("{before}\npublic class Solution {{}}\n");
+            assert_eq!(java_public_type(&source_code), Some("Solution"), "{before}");
+        }
+    }
 }
