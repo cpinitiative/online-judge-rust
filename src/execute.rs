@@ -1,11 +1,4 @@
-use std::{
-    cmp::{max, min},
-    fs::{self, File},
-    io::Write,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::Command,
-};
+use std::{fs::File, io::Write, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use anyhow::{anyhow, Context, Result};
 use aws_sdk_s3::{presigning::PresigningConfig, primitives::ByteStream};
@@ -17,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, HTTPError},
-    run_command::{run_command, CommandOptions},
+    run_command::{read_output, run_command, CommandOptions},
     types::Executable,
     AppState,
 };
@@ -78,7 +71,7 @@ pub struct ExecuteResponse {
     pub verdict: Verdict,
 
     /// If the output is too large, this will be Some(output_url).
-    /// The output URL is a presigned S3 URL that contians the full output.
+    /// The output URL is a presigned S3 URL that contains this response with the full output.
     pub full_output_url: Option<String>,
 }
 
@@ -99,41 +92,16 @@ fn extract_zip(dir: &Path, base64_zip: &str) -> Result<()> {
     }
 }
 
-fn truncate_if_needed(mut str: String, max_len: usize) -> String {
-    if str.len() > max_len {
-        // Note: This could panic if truncating multi-byte characters!
-        str.truncate(max_len);
-        str += "\n[Truncated]";
+/// Keeps the beginning of an output, so that three of them always fit into the answer.
+fn truncate(output: &mut String) {
+    let mut max_len = 250_000;
+    if output.len() > max_len {
+        while !output.is_char_boundary(max_len) {
+            max_len -= 1;
+        }
+        output.truncate(max_len);
+        output.push_str("\n[Truncated]");
     }
-    str
-}
-
-fn truncate_response(mut response: ExecuteResponse) -> ExecuteResponse {
-    let mut remaining_len: usize = 5_000_000;
-
-    response.file_output = response.file_output.map(|str| {
-        truncate_if_needed(
-            str,
-            max(
-                remaining_len / 3,
-                remaining_len - min(response.stdout.len() + response.stderr.len(), remaining_len),
-            ),
-        )
-    });
-    remaining_len -= response.file_output.as_ref().map(|x| x.len()).unwrap_or(0);
-
-    response.stderr = truncate_if_needed(
-        response.stderr,
-        max(
-            remaining_len / 2,
-            remaining_len - min(response.stdout.len(), remaining_len),
-        ),
-    );
-    remaining_len -= response.stderr.len();
-
-    response.stdout = truncate_if_needed(response.stdout, remaining_len);
-
-    response
 }
 
 pub async fn execute(
@@ -202,7 +170,7 @@ pub async fn execute(
     let file_output = if let Some(name) = payload.options.file_io_name {
         let output_file_path = tmp_dir.path().join(name).with_extension("out");
         if Path::exists(&output_file_path) {
-            Some(String::from_utf8_lossy(&fs::read(output_file_path)?).into_owned())
+            Some(read_output(File::open(output_file_path)?)?)
         } else {
             None
         }
@@ -223,7 +191,10 @@ pub async fn execute(
     };
 
     let json_str = serde_json::to_string(&response)?;
-    if json_str.len() > 5_500_000 {
+    // Lambda allows 6 MB per answer. It puts this JSON into another one, where each quotation mark and
+    // backslash takes two bytes. So a line break in an output, which is \n here, takes three.
+    let size = json_str.len() + json_str.matches(['"', '\\']).count();
+    if size > 5_500_000 {
         let id = Uuid::new_v4();
         s3_client
             .put_object()
@@ -244,7 +215,11 @@ pub async fn execute(
             .await?;
 
         response.full_output_url = Some(presigned_url.uri().to_string());
-        return Ok(truncate_response(response));
+        truncate(&mut response.stdout);
+        truncate(&mut response.stderr);
+        if let Some(output) = &mut response.file_output {
+            truncate(output);
+        }
     }
 
     Ok(response)

@@ -1,6 +1,6 @@
 //! Provides a function to run a command and return the output.
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::{os::unix::process::ExitStatusExt, process::Command, str};
@@ -80,6 +80,18 @@ fn parse_timing_stderr(stderr: &str) -> Result<TimingOutput> {
     })
 }
 
+/// Reads an output to its end, but keeps only the first 20 MB. The longest right output of a USACO or
+/// CSES problem has 14 MB, and a program that prints in an endless loop can write 1 GB in 5 seconds.
+pub fn read_output(mut output: impl Read) -> io::Result<String> {
+    let mut start = Vec::new();
+    output.by_ref().take(20_000_000).read_to_end(&mut start)?;
+    let mut start = String::from_utf8_lossy(&start).into_owned();
+    if io::copy(&mut output, &mut io::sink())? > 0 {
+        start.push_str("\n[Truncated]");
+    }
+    Ok(start)
+}
+
 pub fn run_command(
     command: &str,
     working_dir: &Path,
@@ -113,6 +125,9 @@ pub fn run_command(
         let _ = stdin_pipe.write_all(&options.stdin);
     });
 
+    let stdout_pipe = process.stdout.take().expect("Failed to open stdout");
+    let stdout = std::thread::spawn(|| read_output(stdout_pipe));
+
     let process = process.wait_with_output()?;
 
     let timing_output = parse_timing_stderr(String::from_utf8_lossy(&process.stderr).as_ref())?;
@@ -124,7 +139,7 @@ pub fn run_command(
                 signal.to_string()
             })
         }),
-        stdout: String::from_utf8_lossy(&process.stdout).into_owned(),
+        stdout: stdout.join().expect("Failed to read stdout")?,
         stderr: timing_output.stderr,
         wall_time: timing_output.wall_time,
         memory_usage: timing_output.memory_usage,
