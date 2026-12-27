@@ -36,13 +36,33 @@ pub struct CompileResponse {
     pub compile_output: CommandOutput,
 }
 
+/// The IDE uses C++23 by default. The contest IDE uses C++17, like usaco.org.
+const PRECOMPILED_CPP_VERSIONS: [&str; 2] = ["17", "23"];
+
+/// The C++ version whose precompiled bits/stdc++.h the program can use, if any.
+fn version_to_precompile(compile_request: &CompileRequest) -> Option<&'static str> {
+    let options = &compile_request.compiler_options;
+    if compile_request.language != Language::Cpp
+        || !options.contains("-O2")
+        || !compile_request
+            .source_code
+            .contains("#include <bits/stdc++.h>")
+    {
+        return None;
+    }
+    PRECOMPILED_CPP_VERSIONS
+        .into_iter()
+        .find(|version| options.contains(&format!("-std=c++{version}")))
+}
+
 /// Precompile bits/stdc++.h.
 ///
 /// Building bits/stdc++.h can be very slow. We can substantially speed this up by precompiling
 /// headers: https://gcc.gnu.org/onlinedocs/gcc/Precompiled-Headers.html
 ///
-/// However, precompiling headers is slow (~6s for C++23), and /tmp storage space is expensive, so
-/// we only precompile bits/stdc++.h for the default C++ compiler option.
+/// However, precompiling headers is slow (~6s for C++23, less for C++17), so we only do this for the
+/// C++ versions that our sites use. The headers go to /tmp when a container first needs them, so
+/// they don't make the image bigger. There, they take ~100 MB for C++17 and ~120 MB for C++23.
 ///
 /// I believe flags like -Wall are ignored, but flags like -std, -O2, and -fsanitize=address must
 /// match the flags used to precompile the header.
@@ -50,19 +70,9 @@ pub struct CompileResponse {
 /// We don't do this precompilation in the dockerfile because lambda disk read speeds are abysmally
 /// slow (~6 MB/s empirically), and the precompiled headers are quite large.
 fn precompile_headers(compile_request: &CompileRequest) -> Result<()> {
-    let cpp_version = "23";
-
-    if compile_request.language != Language::Cpp
-        || !compile_request.compiler_options.contains("-O2")
-        || !compile_request
-            .compiler_options
-            .contains(&format!("-std=c++{cpp_version}"))
-        || !compile_request
-            .source_code
-            .contains("#include <bits/stdc++.h>")
-    {
+    let Some(cpp_version) = version_to_precompile(compile_request) else {
         return Ok(());
-    }
+    };
 
     let precompiled_header_path =
         format!("/tmp/precompiled-headers/bits/stdc++.h.gch/{cpp_version}");
@@ -237,6 +247,23 @@ pub async fn compile_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precompiles_only_for_our_cpp_versions() {
+        let version = |options: &str, source_code: &str| {
+            version_to_precompile(&CompileRequest {
+                source_code: source_code.to_owned(),
+                compiler_options: options.to_owned(),
+                language: Language::Cpp,
+            })
+        };
+        let source_code = "#include <bits/stdc++.h>\nint main() {}";
+        assert_eq!(version("-std=c++17 -O2 -Wall", source_code), Some("17"));
+        assert_eq!(version("-O2 -std=c++23", source_code), Some("23"));
+        assert_eq!(version("-O2 -std=c++11", source_code), None);
+        assert_eq!(version("-std=c++17", source_code), None);
+        assert_eq!(version("-O2 -std=c++17", "#include <iostream>"), None);
+    }
 
     #[test]
     fn finds_java_public_type() {
