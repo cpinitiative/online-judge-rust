@@ -1,5 +1,3 @@
-use std::fs;
-
 use aws_sdk_s3::presigning::PresigningConfig;
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -13,6 +11,7 @@ mod compile;
 mod compile_and_execute;
 mod error;
 mod execute;
+mod isolation;
 mod run_command;
 mod types;
 
@@ -70,6 +69,7 @@ fn app(state: AppState) -> Router {
         .route("/execute", post(execute_handler))
         .route("/compile-and-execute", post(compile_and_execute_handler))
         .route("/large-input", post(large_input_handler))
+        .layer(axum::middleware::from_fn(isolation::isolate))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state)
 }
@@ -81,7 +81,7 @@ async fn main() -> Result<(), Error> {
     let config = aws_config::load_from_env().await;
     let s3_client = aws_sdk_s3::Client::new(&config);
 
-    fs::create_dir_all("/tmp/precompiled-headers/bits/stdc++.h.gch")?;
+    isolation::start()?;
 
     run(app(AppState { s3_client })).await
 }

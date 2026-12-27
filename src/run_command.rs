@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Output, Stdio};
-use std::{os::unix::process::ExitStatusExt, process::Command, str};
+use std::{os::unix::process::ExitStatusExt, str};
 
 use anyhow::Result;
 use anyhow::{anyhow, Context};
@@ -11,6 +11,8 @@ use bytes::Bytes;
 use nix::sys::signal::Signal;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::isolation;
 
 #[derive(Deserialize)]
 pub struct CommandOptions {
@@ -146,7 +148,9 @@ pub fn run_command(
     working_dir: &Path,
     options: CommandOptions,
 ) -> Result<CommandOutput> {
-    let mut process = Command::new("sh")
+    let mut process = isolation::command("sh");
+    isolation::forbid_network(&mut process);
+    let mut process = process
         .arg("-c")
         .arg(format!(
             "{} {}s {command}",
@@ -194,6 +198,8 @@ pub fn run_command(
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     fn parse_wall_time(elapsed: &str) -> Result<String> {

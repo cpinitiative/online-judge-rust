@@ -3,7 +3,7 @@ use std::{
     io::Write,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::ExitStatus,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -16,6 +16,7 @@ use tempfile::tempdir;
 
 use crate::{
     error::AppError,
+    isolation::{command, trust_headers, HEADERS_DIR},
     run_command::{run_command, CommandOptions, CommandOutput},
     types::{Executable, Language},
 };
@@ -74,15 +75,17 @@ fn precompile_headers(compile_request: &CompileRequest) -> Result<()> {
         return Ok(());
     };
 
-    let precompiled_header_path =
-        format!("/tmp/precompiled-headers/bits/stdc++.h.gch/{cpp_version}");
+    // GCC picks the file in this directory that matches the flags.
+    let precompiled_header_dir = format!("{HEADERS_DIR}/bits/stdc++.h.gch");
+    let precompiled_header_path = format!("{precompiled_header_dir}/{cpp_version}");
 
     if Path::new(&precompiled_header_path).exists() {
         return Ok(());
     }
+    fs::create_dir_all(precompiled_header_dir)?;
 
     // todo: disable in local development
-    if !Command::new("g++")
+    if !command("g++")
         .arg("-o")
         .arg(precompiled_header_path)
         .arg(format!("-std=c++{cpp_version}"))
@@ -96,6 +99,7 @@ fn precompile_headers(compile_request: &CompileRequest) -> Result<()> {
             "Command to precompile header exited with nonzero exit code"
         ));
     }
+    trust_headers()?;
 
     Ok(())
 }
@@ -152,9 +156,9 @@ pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
         println!("Warning: Failed to precompile headers: {err}");
     }
 
-    let command = match compile_request.language {
+    let compile_command = match compile_request.language {
         Language::Cpp => format!(
-            "g++ -I/tmp/precompiled-headers -o {} {} {}",
+            "g++ -I{HEADERS_DIR} -o {} {} {}",
             tmp_out_dir
                 .path()
                 .join(program_filename.clone().with_extension(""))
@@ -187,7 +191,7 @@ pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
         ),
     };
     let compile_output = run_command(
-        &command,
+        &compile_command,
         tmp_dir.path(),
         CommandOptions {
             stdin: Bytes::new(),
@@ -214,7 +218,7 @@ pub fn compile(compile_request: CompileRequest) -> Result<CompileResponse> {
     };
 
     let base64_files = if ExitStatus::from_raw(compile_output.exit_code).success() {
-        if !Command::new("sh")
+        if !command("sh")
             .arg("-c")
             .arg("tar czf executable.tar.gz *")
             .current_dir(tmp_out_dir.path())

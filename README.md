@@ -13,7 +13,7 @@ To create a low-cost, reliable, and fast online judge that:
 Notably, the following are not goals of this project:
 
 - *Is not necessarily consistent*. This is because AWS Lambda can run on different CPU architectures. Since USACO problems generally aren't too sensitive to time constraints, we are OK with this.
-- *Is not necessarily secure*. Malicious code will not harm other AWS resources, but could theoretically return falsified results.
+- *Is not necessarily secure*. Malicious code will not harm other AWS resources, and `src/isolation.rs` keeps it away from the code and results of other users. But it could theoretically return falsified results for itself.
 
 This online judge is meant to be used with the USACO Guide IDE or USACO Guide Groups, so the experience is optimized to make honest users happy most of the time rather than catch malicious users (i.e. we would rather grade problems faster even if that means malicious users can access expected output).
 
