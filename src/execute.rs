@@ -3,7 +3,6 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -16,6 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, HTTPError},
+    isolation::command,
     run_command::{read_output, run_command, CommandOptions},
     types::Executable,
     AppState,
@@ -92,7 +92,7 @@ pub struct ExecuteResponse {
 fn extract_zip(dir: &Path, base64_zip: &str) -> Result<()> {
     let mut tmp_file = NamedTempFile::new()?;
     tmp_file.write_all(&BASE64_STANDARD.decode(base64_zip)?)?;
-    if !Command::new("tar")
+    if !command("tar")
         .arg("xf")
         .arg(tmp_file.path().to_str().unwrap())
         .arg("-C")
